@@ -19,6 +19,7 @@ fun MmsContentReader.MmsMessage.toInboxMessage(): InboxMessage.MMS = InboxMessag
         )
     },
     recipients = recipients,
+    threadId = threadId,
     address = sender,
     date = date,
     subscriptionId = subscriptionId,

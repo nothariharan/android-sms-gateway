@@ -72,7 +72,7 @@ sealed class InboxMessage(
         val body: String?,
         val subject: String?,
         val attachments: List<Attachment>,
-        /** TO recipients; sorted inside the content-digest fallback key. */
+        /** Recipients (TO + CC, excluding the sender); sorted inside the content-digest fallback key. */
         val recipients: List<String>,
         address: String,
         date: Date,
@@ -82,6 +82,8 @@ sealed class InboxMessage(
          * `mms:<_id.hashCode()>` inbox id during dedupe; never part of [id].
          */
         val providerId: Long? = null,
+        /** Device-local conversation id (`thread_id`), when the provider reports one. */
+        val threadId: Long? = null,
     ) : InboxMessage(address, date, subscriptionId) {
         class Attachment(
             val partId: Long,
@@ -105,8 +107,9 @@ sealed class InboxMessage(
 
         /**
          * Fallback key when neither carrier header is present: SHA-256 of the
-         * canonical encoding of sender, timestamp, subject, body, sorted TO
-         * recipients and sorted attachment metadata (content type, name, size).
+         * canonical encoding of sender, timestamp, subject, body, sorted
+         * recipients (TO + CC, excluding the sender) and sorted attachment
+         * metadata (content type, name, size).
          */
         private fun contentDigest(): String {
             val parts = attachments

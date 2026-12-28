@@ -223,10 +223,25 @@ the gateway.
         "data": "<base64>"
       }
     ],
-    "receivedAt": "2026-04-20T17:31:14.000+00:00"
+    "receivedAt": "2026-04-20T17:31:14.000+00:00",
+    "recipients": ["+15551234567", "+15550007777"],
+    "threadId": "42"
   }
 }
 ```
+
+For a group MMS, `recipients` lists the other addresses of the message (its
+TO and CC), so a receiver can tell who else is in the conversation:
+
+- `recipients` is sorted and excludes the `sender`, but usually includes the device's own
+  number; filter it out against `recipient` if you need only the others. It
+  is an empty array for a one-to-one MMS whose provider row has no TO entry,
+  and holds whatever the carrier delivered, so it is not guaranteed complete.
+- `threadId` is the Android conversation id the message was filed under
+  (`content://mms` `thread_id`). It is stable for the same set of
+  participants on this device, so it can key a group conversation, but it is
+  device-local and changes if the handset or its message store is replaced.
+  `null` when the provider does not report one.
 
 ### Message ID and deduplication
 
@@ -239,7 +254,8 @@ by prefix:
 3. **Content digest** — `mms:downloaded` only, when neither header is
    present: the first 16 bytes (128 bits, 32 lowercase hex digits) of the
    SHA-256 digest of the sender, receive timestamp, subject, body, sorted
-   TO recipients, and sorted attachment metadata (content type, name, size).
+   recipients (TO + CC, excluding the sender), and sorted attachment
+   metadata (content type, name, size).
 
 | Event | Prefix | Key | Total length |
 |-------|--------|-----|--------------|
@@ -264,7 +280,7 @@ message was first processed. The content digest does depend on message
 content: provider-local values (`_id`, `partId`) and inline attachment bytes
 are excluded, but the digest still covers sender, timestamp, subject, body,
 recipients, and attachment **metadata only** — not attachment bytes. Two
-distinct MMS with identical sender, sorted TO recipients, second-resolution
+distinct MMS with identical sender, sorted recipients (TO + CC), second-resolution
 timestamp, subject, body, and identical attachment type/name/size (but
 different file bytes) produce the **same** content digest; the app then
 treats the second message as already processed (`isMessageProcessed`),
