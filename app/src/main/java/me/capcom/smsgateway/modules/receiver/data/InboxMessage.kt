@@ -72,8 +72,15 @@ sealed class InboxMessage(
         val body: String?,
         val subject: String?,
         val attachments: List<Attachment>,
-        /** Recipients (TO + CC, excluding the sender); sorted inside the content-digest fallback key. */
+        /**
+         * TO recipients excluding the sender. Feeds the content-digest
+         * fallback key, so it must stay TO-only: widening it to TO + CC
+         * would change the id of already-saved messages and duplicate them
+         * on refresh. CC rides separately in [ccRecipients].
+         */
         val recipients: List<String>,
+        /** CC recipients excluding the sender; payload only, never part of the identity. */
+        val ccRecipients: List<String> = emptyList(),
         address: String,
         date: Date,
         subscriptionId: Int?,
@@ -97,6 +104,10 @@ sealed class InboxMessage(
         override val id: String
             get() = "mms:" + (headerKey(messageId, transactionId) ?: contentDigest())
 
+        /** TO + CC addresses for the payload: both sets merged, deduped across classes. */
+        val allRecipients: List<String>
+            get() = (recipients + ccRecipients).distinct().sorted()
+
         override fun equals(other: Any?): Boolean {
             return other is MMS && id == other.id
         }
@@ -107,9 +118,9 @@ sealed class InboxMessage(
 
         /**
          * Fallback key when neither carrier header is present: SHA-256 of the
-         * canonical encoding of sender, timestamp, subject, body, sorted
-         * recipients (TO + CC, excluding the sender) and sorted attachment
-         * metadata (content type, name, size).
+         * canonical encoding of sender, timestamp, subject, body, sorted TO
+         * recipients ([recipients]) and sorted attachment metadata
+         * (content type, name, size).
          */
         private fun contentDigest(): String {
             val parts = attachments

@@ -22,7 +22,15 @@ object MmsContentReader {
         val attachments: List<MmsAttachment>,
         val subscriptionId: Int?,
         val textOmitted: Boolean = false,
+        /**
+         * TO addresses excluding the sender. Feeds the content-digest
+         * fallback id, so it must stay TO-only: widening it to TO + CC would
+         * change the id of already-saved messages and duplicate them on
+         * refresh. CC rides separately in [ccRecipients].
+         */
         val recipients: List<String> = emptyList(),
+        /** CC addresses excluding the sender; payload only, never part of the identity. */
+        val ccRecipients: List<String> = emptyList(),
         /** Carrier `Message-ID` header (`m_id`), when the provider row carries one. */
         val messageId: String? = null,
         /** MMS `transaction-id` header (`tr_id`), when the provider row carries one. */
@@ -101,10 +109,8 @@ object MmsContentReader {
         // conversation (TO + CC); the device's own number is usually among them.
         val addresses = readAddresses(resolver, mmsId)
         val sender = addresses.from.firstOrNull() ?: "unknown"
-        val recipients = (addresses.to + addresses.cc)
-            .filter { it != sender }
-            .distinct()
-            .sorted()
+        val recipients = normalizeAddresses(addresses.to, sender)
+        val ccRecipients = normalizeAddresses(addresses.cc, sender)
 
         // 3. Parts (body text + attachment metadata)
         val partUri = Uri.parse("content://mms/$mmsId/part")
@@ -186,6 +192,7 @@ object MmsContentReader {
             subscriptionId = subscriptionId,
             textOmitted = textOmitted,
             recipients = recipients,
+            ccRecipients = ccRecipients,
             messageId = messageId,
             transactionId = transactionId,
             threadId = threadId,
@@ -231,6 +238,18 @@ object MmsContentReader {
             cc = byType[ADDR_TYPE_CC].orEmpty(),
         )
     }
+
+    /**
+     * One address class (TO or CC) other than the sender: trimmed, deduped
+     * and sorted. Called per class so the TO set stays the digest identity
+     * and CC never enters it.
+     */
+    private fun normalizeAddresses(addresses: List<String>, sender: String): List<String> =
+        addresses
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != sender }
+            .distinct()
+            .sorted()
 
     private const val TAG = "MmsContentReader"
     private const val ADDRESS_TOKEN = "insert-address-token"

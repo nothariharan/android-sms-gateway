@@ -254,8 +254,10 @@ by prefix:
 3. **Content digest** — `mms:downloaded` only, when neither header is
    present: the first 16 bytes (128 bits, 32 lowercase hex digits) of the
    SHA-256 digest of the sender, receive timestamp, subject, body, sorted
-   recipients (TO + CC, excluding the sender), and sorted attachment
-   metadata (content type, name, size).
+   TO recipients (excluding the sender), and sorted attachment metadata
+   (content type, name, size). The digest keys on TO only, not the
+   `recipients` payload field (TO + CC), so widening the payload cannot
+   change the id of an already-saved message.
 
 | Event | Prefix | Key | Total length |
 |-------|--------|-----|--------------|
@@ -280,7 +282,7 @@ message was first processed. The content digest does depend on message
 content: provider-local values (`_id`, `partId`) and inline attachment bytes
 are excluded, but the digest still covers sender, timestamp, subject, body,
 recipients, and attachment **metadata only** — not attachment bytes. Two
-distinct MMS with identical sender, sorted recipients (TO + CC), second-resolution
+distinct MMS with identical sender, sorted TO recipients, second-resolution
 timestamp, subject, body, and identical attachment type/name/size (but
 different file bytes) produce the **same** content digest; the app then
 treats the second message as already processed (`isMessageProcessed`),
