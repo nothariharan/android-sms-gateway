@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Device-paired end-to-end encryption could not decrypt on any Android version. The RSA-OAEP parameters requested MGF1-SHA-256, which Android Keystore does not authorise below API 35, and Keystore2 also rejects on API 35 and newer because the key is not created with `setMgf1Digests`. MGF1 is now pinned to SHA-1 on both encrypt and decrypt; the OAEP digest remains SHA-256 [15b60b0]
+
+### Added
+- Instrumented tests run on API 25, 30 and 35 in CI, so the encryption round-trip test is no longer local-only [4d0d195]
+
 ## [v1.75.1] - 2026-09-08
 
 ### Changed
