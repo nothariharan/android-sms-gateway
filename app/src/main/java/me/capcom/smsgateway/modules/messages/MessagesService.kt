@@ -17,6 +17,8 @@ import androidx.core.app.ActivityCompat
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.capcom.smsgateway.data.dao.MessagesDao
 import me.capcom.smsgateway.data.entities.Message
@@ -39,6 +41,7 @@ import me.capcom.smsgateway.modules.messages.events.MessageStateChangedEvent
 import me.capcom.smsgateway.modules.messages.exceptions.ConflictException
 import me.capcom.smsgateway.modules.messages.workers.LogTruncateWorker
 import me.capcom.smsgateway.modules.messages.workers.SendMessagesWorker
+import me.capcom.smsgateway.modules.mms.MmsSender
 import me.capcom.smsgateway.receivers.EventsReceiver
 import java.util.Date
 import kotlin.coroutines.coroutineContext
@@ -51,7 +54,13 @@ class MessagesService(
     private val encryptionService: EncryptionService,
     private val events: EventBus,
     private val logsService: LogsService,
+    private val mmsSender: MmsSender,
 ) {
+    // Serializes recipient-state transitions and their event emissions so that
+    // a stale Processed event can never follow a terminal Sent/Failed/Cancelled
+    // event recorded by a concurrently running callback.
+    private val stateMutex = Mutex()
+
     val processingOrder
         get() = settings.processingOrder
 
@@ -103,23 +112,25 @@ class MessagesService(
             throw IllegalStateException("Message $id is not in Pending state")
         }
 
-        dao.cancelMessage(id)
+        return stateMutex.withLock {
+            dao.cancelMessage(id)
 
-        val message = requireNotNull(dao.get(id))
+            val message = requireNotNull(dao.get(id))
 
-        events.emit(
-            MessageStateChangedEvent(
-                id,
-                message.message.source,
-                message.recipients.map { it.phoneNumber }.toSet(),
-                message.message.state,
-                message.message.simNumber,
-                message.message.partsCount,
-                null
+            events.emit(
+                MessageStateChangedEvent(
+                    id,
+                    message.message.source,
+                    message.recipients.map { it.phoneNumber }.toSet(),
+                    message.message.state,
+                    message.message.simNumber,
+                    message.message.partsCount,
+                    null
+                )
             )
-        )
 
-        return message
+            message
+        }
     }
     //#endregion
 
@@ -206,6 +217,22 @@ class MessagesService(
                 "pdu" to intent.extras?.getByteArray("pdu")?.joinToString("") { "%02x".format(it) },
             )
         )
+
+        if (intent.action == EventsReceiver.ACTION_MMS_SENT) {
+            val id = intent.getStringExtra(EventsReceiver.EXTRA_MESSAGE_ID) ?: return
+            val (mmsState, mmsError) = if (resultCode == Activity.RESULT_OK) {
+                ProcessingState.Sent to null
+            } else {
+                ProcessingState.Failed to "MMS send result: ${mmsErrorToMessage(resultCode)}"
+            }
+            try {
+                updateState(id, null, mmsState, mmsError)
+            } finally {
+                MmsSender.cleanup(context, id)
+            }
+            return
+        }
+
         val (state, error) = when (intent.action) {
             EventsReceiver.ACTION_SENT -> when {
                 resultCode != Activity.RESULT_OK -> ProcessingState.Failed to "Send result: " + this.resultToErrorMessage(
@@ -344,7 +371,10 @@ class MessagesService(
         }
 
         try {
-            sendSMS(request)
+            when (request.message.content) {
+                is MessageContent.Mms -> sendMMS(request)
+                else -> sendSMS(request)
+            }
             return true
         } catch (e: Exception) {
             e.printStackTrace()
@@ -359,12 +389,97 @@ class MessagesService(
         return false
     }
 
+    private suspend fun sendMMS(request: StoredSendRequest) {
+        val message = request.message
+        val id = message.id
+        val content = message.content as MessageContent.Mms
+
+        val simNumber = selectSimNumber(request.id, request.params)
+        if (request.params.simNumber == null && simNumber != null) {
+            dao.updateSimNumber(id, simNumber + 1)
+        }
+
+        // Resolve a subscription ID + MSISDN from the chosen SIM slot (if any).
+        // Verizon and some other US carriers silently drop MMS whose From
+        // header is the insert-address-token, so we pass an explicit MSISDN
+        // whenever the platform exposes one.
+        val subscriptionId = simNumber?.let { SubscriptionsHelper.getSubscriptionId(context, it) }
+        val fromMsisdn = simNumber?.let { SubscriptionsHelper.getPhoneNumber(context, it) }
+            ?: SubscriptionsHelper.getActiveSimCards(context)?.firstOrNull()?.phoneNumber
+
+        val decryptedContent = if (message.isEncrypted) {
+            MessageContent.Mms(
+                subject = content.subject?.let { encryptionService.decrypt(it) },
+                text = content.text?.let { encryptionService.decrypt(it) },
+                attachments = content.attachments.map {
+                    it.copy(
+                        name = it.name?.let { v -> encryptionService.decrypt(v) },
+                        data = encryptionService.decrypt(it.data)
+                    )
+                }
+            )
+        } else content
+
+        val recipients = message.phoneNumbers.map { source ->
+            decryptAndNormalizePhone(source, message.isEncrypted, request.params.skipPhoneValidation)
+        }
+
+        dao.updatePartsCount(id, 1 + decryptedContent.attachments.size)
+
+        // Don't set fromMsisdn — insert-address-token lets the MMSC fill
+        // the From field, which matches how Google Messages composes its
+        // PDUs and is what Verizon's MMSC expects.
+        mmsSender.send(id, recipients, decryptedContent, subscriptionId, fromMsisdn)
+
+        // Move all recipients out of Pending immediately so the worker loop
+        // does not re-pull this message while we wait for ACTION_MMS_SENT.
+        // State transitions to Sent/Failed are driven by processStateIntent.
+        // Only transition recipients that are still Pending: if the
+        // ACTION_MMS_SENT callback already recorded Sent/Failed, the terminal
+        // state must not be overwritten.
+        message.phoneNumbers.forEach { src ->
+            markProcessedIfPending(id, src)
+        }
+    }
+
+    private suspend fun markProcessedIfPending(id: String, phone: String) = stateMutex.withLock {
+        val updated = dao.updateRecipientStateIfPending(
+            id,
+            phone,
+            ProcessingState.Processed,
+            null
+        )
+        if (updated == 0) return@withLock
+
+        val msg = requireNotNull(getMessage(id))
+
+        // If ACTION_MMS_SENT/ACTION_SENT already recorded a terminal state,
+        // that handler emitted the corresponding event; do not emit a stale
+        // Processed event after it. The mutex ensures this check and the emit
+        // cannot be interleaved with the terminal state transition.
+        if (msg.recipients.firstOrNull { it.phoneNumber == phone }?.state != ProcessingState.Processed) {
+            return@withLock
+        }
+
+        events.emit(
+            MessageStateChangedEvent(
+                id,
+                msg.message.source,
+                setOf(phone),
+                ProcessingState.Processed,
+                msg.message.simNumber,
+                msg.message.partsCount,
+                null
+            )
+        )
+    }
+
     private suspend fun updateState(
         id: String,
         phone: String?,
         state: ProcessingState,
         error: String? = null
-    ) {
+    ) = stateMutex.withLock {
         if (phone == null) {
             dao.updateRecipientsState(id, state, error)
         } else {
@@ -449,6 +564,9 @@ class MessagesService(
                     }
                 }
 
+                is MessageContent.Mms ->
+                    throw IllegalStateException("MMS content must be handled via sendMMS")
+
                 is MessageContent.Data -> {
                     val data = when (message.isEncrypted) {
                         true -> encryptionService.decrypt(content.data)
@@ -507,18 +625,16 @@ class MessagesService(
                 }
 
                 try {
-                    val phoneNumber = when (message.isEncrypted) {
-                        true -> encryptionService.decrypt(sourcePhoneNumber)
-                        false -> sourcePhoneNumber
-                    }
-                    val normalizedPhoneNumber = when (request.params.skipPhoneValidation) {
-                        true -> phoneNumber.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
-                        false -> PhoneHelper.filterPhoneNumber(phoneNumber, countryCode ?: "RU")
-                    }
+                    val normalizedPhoneNumber = decryptAndNormalizePhone(
+                        sourcePhoneNumber, message.isEncrypted, request.params.skipPhoneValidation,
+                    )
 
                     sendFn(normalizedPhoneNumber, sentIntent, deliveredIntent)
 
-                    updateState(id, sourcePhoneNumber, ProcessingState.Processed)
+                    // Only transition recipients that are still Pending: if the
+                    // ACTION_SENT callback already recorded Sent/Failed, the
+                    // terminal state must not be overwritten.
+                    markProcessedIfPending(id, sourcePhoneNumber)
                 } catch (th: Throwable) {
                     logsService.insert(
                         LogEntry.Priority.ERROR,
@@ -571,6 +687,34 @@ class MessagesService(
             } else {
                 context.getSystemService(SmsManager::class.java)
             }
+        }
+    }
+
+    private fun mmsErrorToMessage(resultCode: Int): String {
+        return when (resultCode) {
+            Activity.RESULT_OK -> "OK"
+            SmsManager.MMS_ERROR_UNSPECIFIED -> "MMS_ERROR_UNSPECIFIED (An unspecified error occurred)"
+            SmsManager.MMS_ERROR_INVALID_APN -> "MMS_ERROR_INVALID_APN (The APN is invalid)"
+            SmsManager.MMS_ERROR_UNABLE_CONNECT_MMS -> "MMS_ERROR_UNABLE_CONNECT_MMS (Unable to connect to the MMS service)"
+            SmsManager.MMS_ERROR_HTTP_FAILURE -> "MMS_ERROR_HTTP_FAILURE (HTTP failure during MMS transfer)"
+            SmsManager.MMS_ERROR_IO_ERROR -> "MMS_ERROR_IO_ERROR (An I/O error occurred)"
+            SmsManager.MMS_ERROR_RETRY -> "MMS_ERROR_RETRY (The carrier indicated a retry is needed)"
+            SmsManager.MMS_ERROR_CONFIGURATION_ERROR -> "MMS_ERROR_CONFIGURATION_ERROR (MMS configuration error)"
+            SmsManager.MMS_ERROR_NO_DATA_NETWORK -> "MMS_ERROR_NO_DATA_NETWORK (No data network available)"
+            else -> "Unknown MMS error: $resultCode"
+        }
+    }
+
+    private fun decryptAndNormalizePhone(
+        source: String,
+        isEncrypted: Boolean,
+        skipValidation: Boolean,
+    ): String {
+        val phone = if (isEncrypted) encryptionService.decrypt(source) else source
+        return if (skipValidation) {
+            phone.filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
+        } else {
+            PhoneHelper.filterPhoneNumber(phone, countryCode ?: "RU")
         }
     }
 

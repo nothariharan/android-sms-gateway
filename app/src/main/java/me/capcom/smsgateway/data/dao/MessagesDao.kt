@@ -194,6 +194,33 @@ interface MessagesDao {
         )
     }
 
+    @Query("UPDATE messagerecipient SET state = :state, error = :error WHERE messageId = :id AND phoneNumber = :phoneNumber AND state = 'Pending'")
+    fun _updateRecipientStateIfPending(
+        id: String,
+        phoneNumber: String,
+        state: ProcessingState,
+        error: String?
+    ): Int
+
+    @Transaction
+    fun updateRecipientStateIfPending(
+        id: String,
+        phoneNumber: String,
+        state: ProcessingState,
+        error: String?
+    ): Int {
+        val updated = _updateRecipientStateIfPending(id, phoneNumber, state, error)
+        if (updated == 0) return 0
+
+        _insertRecipientStates(
+            listOf(
+                RecipientState(id, phoneNumber, state, System.currentTimeMillis())
+            )
+        )
+        
+        return updated
+    }
+
     @Query("UPDATE messagerecipient SET state = :state, error = :error WHERE messageId = :id AND state <> 'Failed'")
     fun _updateRecipientsState(
         id: String,
