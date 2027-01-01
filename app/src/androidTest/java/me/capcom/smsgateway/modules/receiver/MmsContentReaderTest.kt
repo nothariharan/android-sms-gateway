@@ -13,6 +13,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assume
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -27,6 +29,13 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class MmsContentReaderTest {
+
+    @Before
+    fun requireWrapApi() {
+        // ContentResolver.wrap requires API 29; the app supports API 23 onward,
+        // so skip on older devices instead of failing with NoSuchMethodError.
+        Assume.assumeTrue(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+    }
 
     @Test
     fun readsGroupAddressesAndKeepsSubscriptionIdAligned() {
