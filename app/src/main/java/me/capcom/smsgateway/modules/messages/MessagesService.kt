@@ -149,7 +149,15 @@ class MessagesService(
             else -> SendMessagesWorker.IMMEDIATE
         }
 
-        SendMessagesWorker.start(context, true, startTime)
+        if (startTime == SendMessagesWorker.IMMEDIATE) {
+            SendMessagesWorker.start(
+                context,
+                nextScheduled != null || priority >= Message.PRIORITY_EXPEDITED,
+                SendMessagesWorker.IMMEDIATE
+            )
+        } else {
+            SendMessagesWorker.start(context, true, startTime)
+        }
 
         return message
     }
