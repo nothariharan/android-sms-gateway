@@ -5,6 +5,7 @@ import android.util.Base64
 import com.google.gson.GsonBuilder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import me.capcom.smsgateway.extensions.configure
@@ -28,6 +29,12 @@ class InboxUploadService : KoinComponent {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val gson = GsonBuilder().configure().create()
 
+    /**
+     * Returns the launched job so a cold-process broadcast receiver can keep
+     * itself alive with `goAsync()` until the upload row is persisted;
+     * `null` when the upload is skipped synchronously (header-only MMS or
+     * no passphrase set).
+     */
     fun enqueue(
         context: Context,
         message: InboxMessage,
@@ -35,11 +42,11 @@ class InboxUploadService : KoinComponent {
         recipient: String?,
         simNumber: Int?,
         date: Date,
-    ) {
+    ): Job? {
         // Header-only MMS events have no content and are never uploaded,
         // regardless of the passphrase — skip silently as before.
         if (message is InboxMessage.MmsHeaders) {
-            return
+            return null
         }
 
         // The server only accepts encrypted inbox messages, and encryption
@@ -52,10 +59,10 @@ class InboxUploadService : KoinComponent {
                 "Inbox upload skipped: encryption passphrase is not set. " +
                         "Set it in Settings → Encryption → Passphrase to upload received messages to the server",
             )
-            return
+            return null
         }
 
-        scope.launch {
+        return scope.launch {
             try {
                 val mapped = mapAndEncrypt(message) ?: return@launch
                 repository.enqueue(
